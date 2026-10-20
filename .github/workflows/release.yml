@@ -13,7 +13,20 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --all-targets --locked
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Test remote port safety checks
+        run: python -B -m unittest discover -s tests -p test_remote_port.py -v
       - name: Build
         run: cargo build --release --locked
       - name: Install Inno Setup
@@ -32,5 +45,6 @@ jobs:
             dist/PortWeave-*-windows-x86_64-Setup.exe
             dist/PortWeave-windows-x86_64.zip
             dist/SHA256SUMS.txt
-          generate_release_notes: true
+          body_path: docs/releases/${{ github.ref_name }}.md
+          generate_release_notes: false
           fail_on_unmatched_files: true

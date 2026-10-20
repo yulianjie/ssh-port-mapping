@@ -160,6 +160,25 @@ Windows 系统通知；此行为没有关闭开关，即使主窗口已经隐藏
 **设置 → 应用行为** 中点击 **发送测试通知** 检查当前 Windows 通知环境。Windows
 仍可能根据用户的勿扰或系统通知策略决定通知的最终呈现方式。
 
+### 检查并手动释放远端端口
+
+远程转发报告 `remote port forwarding failed for listen port ...` 时，应用会暂停该
+隧道的自动重试。此错误也可能由远端转发策略造成，因此不会直接认定端口被占用。
+在隧道卡片点击 **检查远端端口**，查看实际监听地址、进程 PID、启动时间和连接数。
+检查通过当前隧道的 SSH 配置连接，检查连接本身不会创建端口转发。
+
+如果占用者可识别为当前登录用户的单个 SSH 转发会话，且没有任务子进程或其他监听
+端口，卡片会显示 **确认关闭并重连**。只有手动点击这个按钮，应用才会重新核对
+远端机器、进程启动标识和监听 socket，然后正常终止该会话并重连原端口。
+占用信息不能证明会话已经失效，关闭会中断该会话的全部转发连接，请先核对。
+取消、重新检查、应用启动和自动重连都不会自行关闭远端进程。
+
+此功能目前支持 Linux 远端，需要 `python3`；安全关闭还需要 Python 3.9+ 及内核
+提供的 pidfd。进程信息不可见时，需要远端允许当前账户免交互执行 `sudo python3`。
+应用不会询问或保存 sudo 密码，不会关闭业务进程、SSH 主服务或其他用户的会话，
+也不会使用按端口批量终止进程的命令。权限不足、进程已变化或操作结果不明时，
+必须重新检查并取得新的手动确认；不会自动重复关闭或升级为强制终止。
+
 ## 数据与安全
 
 配置文件位于 Windows 用户配置目录：
@@ -196,6 +215,7 @@ cargo build --release --locked --target-dir target/installer-build
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
+python -B -m unittest discover -s tests -p test_remote_port.py
 cargo build --release
 ```
 
@@ -212,7 +232,7 @@ cargo tree | Select-String wgpu
 
 ## 当前范围
 
-0.3 版本聚焦 Windows 桌面使用。核心配置与 SSH 进程管理代码保持平台无关；macOS
+0.6 版本聚焦 Windows 桌面使用。核心配置与 SSH 进程管理代码保持平台无关；macOS
 已启用托盘依赖但尚未完成发布验收，Linux 托盘和窗口后端暂未打包。
 
 ## License

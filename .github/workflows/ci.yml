@@ -23,6 +23,11 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test --all-targets
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Test remote port safety checks
+        run: python -B -m unittest discover -s tests -p test_remote_port.py -v
       - name: Build release binary
         run: cargo build --release --locked
       - name: Install Inno Setup

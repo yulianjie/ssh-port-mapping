@@ -18,10 +18,11 @@ use portweave::config::{
 };
 use portweave::notification::{self, NotificationEvent};
 use portweave::reconnect::{ReconnectTracker, RetryDecision};
+use portweave::remote_port::{self, Inspection};
 use portweave::ssh::{ProcessEvent, TunnelManager};
 use portweave::ssh_config::{SshConfigImport, SshConnection, import_default_ssh_config};
 use portweave::startup;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -78,6 +79,12 @@ enum Message {
     RequestDelete(Uuid),
     ConfirmDelete(Uuid),
     CancelDelete,
+    InspectRemotePort(Uuid),
+    RemotePortInspected(Uuid, Uuid, Result<Inspection, String>),
+    ConfirmRemoteClose(Uuid, Uuid),
+    RemotePortClosed(Uuid, Uuid, Result<(), String>),
+    CancelRemotePort(Uuid),
+    ResumeAfterInspection(Uuid, Uuid),
     NewTunnel,
     ImportSshConfig,
     SshConfigImported(Result<SshConfigImport, String>),
@@ -131,6 +138,24 @@ struct PortWeave {
     imported_connections: Vec<SshConnection>,
     import_source: Option<PathBuf>,
     importing: bool,
+    remote_conflicts: HashSet<Uuid>,
+    remote_ports: HashMap<Uuid, RemotePortState>,
+    latest_ssh_pids: HashMap<Uuid, u32>,
+}
+
+#[derive(Debug, Clone)]
+struct RemotePortState {
+    token: Uuid,
+    config: TunnelConfig,
+    phase: RemotePortPhase,
+}
+
+#[derive(Debug, Clone)]
+enum RemotePortPhase {
+    Inspecting,
+    Review(Inspection),
+    Closing,
+    Failed(String),
 }
 
 impl PortWeave {
@@ -177,6 +202,9 @@ impl PortWeave {
             imported_connections: Vec::new(),
             import_source: None,
             importing: false,
+            remote_conflicts: HashSet::new(),
+            remote_ports: HashMap::new(),
+            latest_ssh_pids: HashMap::new(),
         };
 
         let autostart_ids: Vec<_> = app
@@ -240,13 +268,24 @@ impl PortWeave {
                 }
             }
             Message::Edit(id) => {
+                if self.remote_port_closing(id) {
+                    return Task::none();
+                }
+                self.remote_ports.remove(&id);
                 if let Some(tunnel) = self.config.tunnels.iter().find(|item| item.id == id) {
                     self.form = TunnelForm::from_tunnel(tunnel);
                     self.page = Page::Editor;
                 }
             }
-            Message::RequestDelete(id) => self.pending_delete = Some(id),
+            Message::RequestDelete(id) => {
+                if !self.remote_port_closing(id) {
+                    self.pending_delete = Some(id);
+                }
+            }
             Message::ConfirmDelete(id) => {
+                if self.remote_port_closing(id) {
+                    return Task::none();
+                }
                 self.stop_tunnel(id);
                 let name = self
                     .config
@@ -262,6 +301,72 @@ impl PortWeave {
                 self.pending_delete = None;
             }
             Message::CancelDelete => self.pending_delete = None,
+            Message::InspectRemotePort(id) => return self.inspect_remote_port(id),
+            Message::RemotePortInspected(id, token, result) => {
+                if !self.current_remote_operation(id, token) {
+                    return Task::none();
+                }
+                if !matches!(self.remote_ports[&id].phase, RemotePortPhase::Inspecting) {
+                    return Task::none();
+                }
+                let name = self.tunnel_name(id);
+                let phase = match result {
+                    Ok(inspection) => {
+                        self.push_log(format!("[{name}] 远端端口检查完成；尚未关闭任何进程。"));
+                        RemotePortPhase::Review(inspection)
+                    }
+                    Err(error) => {
+                        self.push_log(format!("[{name}] 远端端口检查失败：{error}"));
+                        RemotePortPhase::Failed(error)
+                    }
+                };
+                if let Some(state) = self.remote_ports.get_mut(&id) {
+                    state.phase = phase;
+                }
+            }
+            Message::ConfirmRemoteClose(id, token) => return self.confirm_remote_close(id, token),
+            Message::RemotePortClosed(id, token, result) => {
+                if !self.current_remote_operation(id, token)
+                    || !matches!(self.remote_ports[&id].phase, RemotePortPhase::Closing)
+                {
+                    return Task::none();
+                }
+                let name = self.tunnel_name(id);
+                match result {
+                    Ok(()) => {
+                        let port = self.remote_ports[&id].config.bind_port;
+                        self.remote_ports.remove(&id);
+                        self.push_log(format!(
+                            "[{name}] 经手动确认关闭远端转发会话，端口 {port} 已释放；正在重连。"
+                        ));
+                        self.start_tunnel(id);
+                    }
+                    Err(error) => {
+                        self.push_log(format!("[{name}] 远端关闭未能确认完成：{error}"));
+                        if let Some(state) = self.remote_ports.get_mut(&id) {
+                            state.phase = RemotePortPhase::Failed(error);
+                        }
+                    }
+                }
+            }
+            Message::CancelRemotePort(id) => {
+                if !self.remote_port_closing(id) {
+                    self.remote_ports.remove(&id);
+                    self.push_log(format!(
+                        "[{}] 已取消远端端口处理，未请求关闭进程；隧道保持停止。",
+                        self.tunnel_name(id)
+                    ));
+                }
+            }
+            Message::ResumeAfterInspection(id, token) => {
+                if self.current_remote_operation(id, token)
+                    && matches!(&self.remote_ports[&id].phase,
+                        RemotePortPhase::Review(inspection) if inspection.listeners.is_empty())
+                {
+                    self.remote_ports.remove(&id);
+                    self.start_tunnel(id);
+                }
+            }
             Message::NewTunnel => {
                 self.form = TunnelForm::default();
                 self.page = Page::Editor;
@@ -368,7 +473,19 @@ impl PortWeave {
     fn on_tick(&mut self) -> Task<Message> {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
-                ProcessEvent::Output { id, line } => {
+                ProcessEvent::Output { id, pid, line } => {
+                    if self.latest_ssh_pids.get(&id) == Some(&pid)
+                        && self.config.tunnels.iter().any(|config| {
+                            config.id == id
+                                && config.kind == ForwardKind::Remote
+                                && remote_port::is_forward_conflict(&line, config.bind_port)
+                        })
+                    {
+                        self.remote_conflicts.insert(id);
+                        self.reconnect.cancel(id);
+                        self.errors
+                            .insert(id, format!("{line}；自动重试已暂停，请检查远端端口。"));
+                    }
                     let name = self.tunnel_name(id);
                     self.push_log(format!("[{name}] {line}"));
                 }
@@ -409,12 +526,99 @@ impl PortWeave {
         }
     }
 
-    fn start_tunnel(&mut self, id: Uuid) {
+    fn remote_port_closing(&self, id: Uuid) -> bool {
+        self.remote_ports
+            .get(&id)
+            .is_some_and(|state| matches!(state.phase, RemotePortPhase::Closing))
+    }
+
+    fn current_remote_operation(&self, id: Uuid, token: Uuid) -> bool {
+        self.remote_ports.get(&id).is_some_and(|state| {
+            state.token == token
+                && !self.manager.is_running(id)
+                && self
+                    .config
+                    .tunnels
+                    .iter()
+                    .any(|config| config == &state.config)
+        })
+    }
+
+    fn inspect_remote_port(&mut self, id: Uuid) -> Task<Message> {
+        if self.manager.is_running(id) || self.remote_port_closing(id) {
+            return Task::none();
+        }
+        let Some(config) = self
+            .config
+            .tunnels
+            .iter()
+            .find(|config| config.id == id && config.kind == ForwardKind::Remote)
+            .cloned()
+        else {
+            return Task::none();
+        };
         self.reconnect.cancel(id);
+        self.latest_ssh_pids.remove(&id);
+        self.pending_delete = None;
+        let token = Uuid::new_v4();
+        self.remote_ports.insert(
+            id,
+            RemotePortState {
+                token,
+                config: config.clone(),
+                phase: RemotePortPhase::Inspecting,
+            },
+        );
+        self.push_log(format!(
+            "[{}] 正在检查远端端口 {}；仅检查，自动重试已暂停。",
+            config.name, config.bind_port
+        ));
+        remote_task(
+            move || remote_port::inspect(&config),
+            move |result| Message::RemotePortInspected(id, token, result),
+        )
+    }
+
+    fn confirm_remote_close(&mut self, id: Uuid, token: Uuid) -> Task<Message> {
+        if !self.current_remote_operation(id, token) {
+            return Task::none();
+        }
+        let state = &self.remote_ports[&id];
+        let RemotePortPhase::Review(inspection) = &state.phase else {
+            return Task::none();
+        };
+        if !inspection.can_confirm(state.config.bind_port) {
+            return Task::none();
+        }
+        let inspection = inspection.clone();
+        let config = state.config.clone();
+        self.remote_ports
+            .get_mut(&id)
+            .expect("已验证操作存在")
+            .phase = RemotePortPhase::Closing;
+        self.push_log(format!(
+            "[{}] 用户已手动确认关闭远端 PID {}；正在重新核对占用。",
+            config.name, inspection.processes[0].pid
+        ));
+        remote_task(
+            move || remote_port::terminate(&config, &inspection),
+            move |result| Message::RemotePortClosed(id, token, result),
+        )
+    }
+
+    fn start_tunnel(&mut self, id: Uuid) {
+        if self.remote_ports.contains_key(&id) {
+            return;
+        }
+        self.reconnect.cancel(id);
+        self.remote_conflicts.remove(&id);
         self.start_tunnel_attempt(id, None);
     }
 
     fn start_tunnel_attempt(&mut self, id: Uuid, retry_attempt: Option<u16>) {
+        if self.remote_ports.contains_key(&id) || self.remote_conflicts.contains(&id) {
+            return;
+        }
         let Some(config) = self
             .config
             .tunnels
@@ -427,6 +631,7 @@ impl PortWeave {
         let name = config.name.clone();
         match self.manager.start(&config, self.event_tx.clone()) {
             Ok(pid) => {
+                self.latest_ssh_pids.insert(id, pid);
                 self.reconnect.mark_started(id, retry_attempt);
                 self.errors.remove(&id);
                 if let Some(attempt) = retry_attempt {
@@ -466,6 +671,12 @@ impl PortWeave {
     }
 
     fn stop_tunnel(&mut self, id: Uuid) {
+        if self.remote_port_closing(id) {
+            return;
+        }
+        self.remote_ports.remove(&id);
+        self.remote_conflicts.remove(&id);
+        self.latest_ssh_pids.remove(&id);
         let name = self.tunnel_name(id);
         let was_reconnecting = self.reconnect.contains(id);
         self.reconnect.cancel(id);
@@ -484,6 +695,10 @@ impl PortWeave {
     }
 
     fn handle_disconnect(&mut self, id: Uuid, runtime: Duration, failure: String) {
+        if self.remote_conflicts.contains(&id) {
+            self.reconnect.cancel(id);
+            return;
+        }
         let Some(config) = self
             .config
             .tunnels
@@ -558,6 +773,13 @@ impl PortWeave {
         match self.form.to_tunnel() {
             Ok(tunnel) => {
                 let id = tunnel.id;
+                if self.remote_port_closing(id) {
+                    self.form.error = Some("正在关闭远端会话，请等待完成后再编辑。".into());
+                    return;
+                }
+                self.remote_ports.remove(&id);
+                self.remote_conflicts.remove(&id);
+                self.latest_ssh_pids.remove(&id);
                 if self.manager.is_running(id) || self.reconnect.contains(id) {
                     self.stop_tunnel(id);
                     self.push_log(format!("[{}] 配置已更改，因此已停止。", tunnel.name));
@@ -763,7 +985,17 @@ impl PortWeave {
     fn tunnel_card<'a>(&'a self, tunnel: &'a TunnelConfig) -> Element<'a, Message> {
         let running = self.manager.is_running(tunnel.id);
         let pending_retry = self.reconnect.pending(tunnel.id);
-        let (status, status_color) = if let Some(retry) = pending_retry {
+        let (status, status_color) = if let Some(state) = self.remote_ports.get(&tunnel.id) {
+            (
+                match state.phase {
+                    RemotePortPhase::Inspecting => "正在检查远端端口 · 自动重试已暂停",
+                    RemotePortPhase::Closing => "正在核对并关闭远端会话",
+                    _ => "远端端口待处理 · 自动重试已暂停",
+                }
+                .into(),
+                Color::from_rgb8(250, 204, 21),
+            )
+        } else if let Some(retry) = pending_retry {
             let remaining = retry
                 .due_at
                 .saturating_duration_since(Instant::now())
@@ -796,7 +1028,9 @@ impl PortWeave {
             ("已停止".into(), Color::from_rgb8(148, 163, 184))
         };
 
-        let action = if running {
+        let action = if self.remote_ports.contains_key(&tunnel.id) {
+            button("处理中").style(button::secondary)
+        } else if running {
             button("停止")
                 .style(button::danger)
                 .on_press(Message::Stop(tunnel.id))
@@ -811,7 +1045,9 @@ impl PortWeave {
         };
 
         let mut actions = row![action].spacing(10).align_y(Alignment::Center);
-        if self.pending_delete == Some(tunnel.id) {
+        if self.remote_port_closing(tunnel.id) {
+            // Confirmed close is already in flight; do not allow editing its destination.
+        } else if self.pending_delete == Some(tunnel.id) {
             actions = actions
                 .push(
                     button("确认删除")
@@ -878,11 +1114,127 @@ impl PortWeave {
         if let Some(error) = self.errors.get(&tunnel.id) {
             body = body.push(text(error).size(12).color(Color::from_rgb8(248, 113, 113)));
         }
+        if let Some(state) = self.remote_ports.get(&tunnel.id) {
+            body = body.push(self.remote_port_panel(tunnel, state));
+        } else if !running && tunnel.kind == ForwardKind::Remote {
+            body = body.push(
+                button("检查远端端口")
+                    .style(button::secondary)
+                    .on_press(Message::InspectRemotePort(tunnel.id)),
+            );
+        }
 
         container(body)
             .padding(18)
             .width(Fill)
             .style(container::rounded_box)
+            .into()
+    }
+
+    fn remote_port_panel<'a>(
+        &'a self,
+        tunnel: &'a TunnelConfig,
+        state: &'a RemotePortState,
+    ) -> Element<'a, Message> {
+        let mut body = column![
+            text(format!(
+                "远端端口检查 · {} · 端口 {}",
+                tunnel.destination(),
+                tunnel.bind_port
+            ))
+            .size(16),
+        ]
+        .spacing(10);
+        match &state.phase {
+            RemotePortPhase::Inspecting => {
+                body = body
+                    .push(text("正在读取监听与进程信息，不会关闭任何进程…").size(13))
+                    .push(
+                        button("取消检查")
+                            .style(button::secondary)
+                            .on_press(Message::CancelRemotePort(tunnel.id)),
+                    );
+            }
+            RemotePortPhase::Closing => {
+                body = body.push(text(
+                    "已收到本次手动确认。正在重新核对进程身份并正常终止；完成后自动重连原端口。",
+                ));
+            }
+            RemotePortPhase::Failed(error) => {
+                body = body
+                    .push(text(error).size(13).color(Color::from_rgb8(248, 113, 113)))
+                    .push(text("不会自动重复关闭进程。请重新检查，取得新结果后再次确认。").size(12))
+                    .push(
+                        row![
+                            button("重新检查")
+                                .style(button::secondary)
+                                .on_press(Message::InspectRemotePort(tunnel.id)),
+                            button("取消")
+                                .style(button::text)
+                                .on_press(Message::CancelRemotePort(tunnel.id)),
+                        ]
+                        .spacing(10),
+                    );
+            }
+            RemotePortPhase::Review(inspection) => {
+                if inspection.listeners.is_empty() {
+                    body = body.push(text("当前端口没有监听，无需关闭进程。")).push(
+                        button("直接重连")
+                            .style(button::primary)
+                            .on_press(Message::ResumeAfterInspection(tunnel.id, state.token)),
+                    );
+                } else {
+                    for listener in &inspection.listeners {
+                        body = body.push(
+                            text(format!("监听：{}:{}", listener.address, listener.port)).size(13),
+                        );
+                    }
+                    for process in &inspection.processes {
+                        body = body
+                            .push(
+                                text(format!(
+                                    "进程：{} · PID {} · UID {}",
+                                    process.comm, process.pid, process.uid
+                                ))
+                                .size(14),
+                            )
+                            .push(text(format!("程序：{}", process.exe)).size(12))
+                            .push(text(format!("启动时间（UTC）：{}", process.started)).size(12))
+                            .push(
+                                text(format!(
+                                    "此端口连接数：{}，其中待关闭连接：{}",
+                                    process.connections, process.close_wait
+                                ))
+                                .size(12),
+                            );
+                    }
+                    for blocker in &inspection.blockers {
+                        body =
+                            body.push(text(blocker).size(13).color(Color::from_rgb8(250, 204, 21)));
+                    }
+                    if inspection.can_confirm(tunnel.bind_port) {
+                        body = body.push(text("请确认这是可以中断的旧会话。程序无法仅凭占用信息判断是否失效；关闭会中断该 SSH 会话的全部转发连接。").size(13))
+                            .push(button("确认关闭并重连").style(button::danger)
+                                .on_press(Message::ConfirmRemoteClose(tunnel.id, state.token)));
+                    }
+                }
+                body = body.push(
+                    row![
+                        button("重新检查")
+                            .style(button::secondary)
+                            .on_press(Message::InspectRemotePort(tunnel.id)),
+                        button("取消，保持停止")
+                            .style(button::text)
+                            .on_press(Message::CancelRemotePort(tunnel.id)),
+                    ]
+                    .spacing(10),
+                );
+            }
+        }
+        container(body)
+            .padding(16)
+            .width(Fill)
+            .style(container::dark)
             .into()
     }
 
@@ -1376,6 +1728,23 @@ fn nav_button(label: &str, page: Page, current: Page) -> Element<'_, Message> {
         .into()
 }
 
+fn remote_task<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    done: impl FnOnce(Result<T, String>) -> Message + Send + 'static,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            let (tx, rx) = iced::futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(work());
+            });
+            rx.await
+                .unwrap_or_else(|_| Err("远端操作线程异常结束，请重新检查".into()))
+        },
+        done,
+    )
+}
+
 fn detail<'a>(
     label: &'a str,
     value: impl iced::widget::text::IntoFragment<'a>,
@@ -1404,4 +1773,156 @@ fn field<'a>(label: &'a str, input: iced::widget::TextInput<'a, Message>) -> Ele
     .spacing(6)
     .width(Fill)
     .into()
+}
+
+#[cfg(test)]
+mod remote_port_tests {
+    use super::*;
+
+    fn app() -> (PortWeave, Uuid) {
+        let id = Uuid::new_v4();
+        let tunnel: TunnelConfig = serde_json::from_value(serde_json::json!({
+            "id": id, "name": "test", "host": "example.invalid", "user": "developer",
+            "ssh_port": 22, "kind": "remote", "bind_port": 17897, "target_port": 7897
+        }))
+        .unwrap();
+        let (event_tx, event_rx) = mpsc::channel();
+        let (notification_tx, notification_rx) = mpsc::channel();
+        (
+            PortWeave {
+                config: AppConfig {
+                    tunnels: vec![tunnel],
+                    ..AppConfig::default()
+                },
+                config_path: PathBuf::new(),
+                page: Page::Tunnels,
+                form: TunnelForm::default(),
+                manager: TunnelManager::default(),
+                event_tx,
+                event_rx,
+                notification_tx,
+                notification_rx,
+                reconnect: ReconnectTracker::default(),
+                logs: VecDeque::new(),
+                errors: HashMap::new(),
+                banner: None,
+                window_id: None,
+                initial_window_event_seen: true,
+                tray_available: false,
+                launch_at_login_supported: false,
+                launch_at_login: false,
+                pending_delete: None,
+                imported_connections: Vec::new(),
+                import_source: None,
+                importing: false,
+                remote_conflicts: HashSet::new(),
+                remote_ports: HashMap::new(),
+                latest_ssh_pids: HashMap::new(),
+            },
+            id,
+        )
+    }
+
+    fn report() -> Inspection {
+        serde_json::from_value(serde_json::json!({
+            "version": 1, "port": 17897, "listeners": [{"address": "127.0.0.1", "port": 17897, "inode": "100", "state": "0A"}],
+            "processes": [{"pid": 123, "uid": 1000, "comm": "sshd", "exe": "/usr/sbin/sshd", "start_ticks": 1,
+                "started": "2026-10-20T00:00:00Z", "other_ports": [], "children": [], "connections": 2,
+                "close_wait": 1, "is_ssh_session": true}], "blockers": [], "can_terminate": true, "identity": {}
+        })).unwrap()
+    }
+
+    fn state(app: &mut PortWeave, id: Uuid, phase: RemotePortPhase) -> Uuid {
+        let token = Uuid::new_v4();
+        app.remote_ports.insert(
+            id,
+            RemotePortState {
+                token,
+                config: app.config.tunnels[0].clone(),
+                phase,
+            },
+        );
+        token
+    }
+
+    #[test]
+    fn inspection_result_waits_for_confirmation_and_cancel_never_closes() {
+        let (mut app, id) = app();
+        let token = state(&mut app, id, RemotePortPhase::Inspecting);
+        let _ = app.update(Message::RemotePortInspected(id, token, Ok(report())));
+        assert!(matches!(
+            app.remote_ports[&id].phase,
+            RemotePortPhase::Review(_)
+        ));
+        let _ = app.update(Message::CancelRemotePort(id));
+        assert!(!app.remote_ports.contains_key(&id));
+        let _ = app.update(Message::ConfirmRemoteClose(id, token));
+        assert!(!app.remote_port_closing(id));
+        assert_eq!(app.manager.running_count(), 0);
+    }
+
+    #[test]
+    fn ignores_results_and_confirmations_after_config_changes_or_new_inspection() {
+        let (mut app, id) = app();
+        let token = state(&mut app, id, RemotePortPhase::Review(report()));
+        let _ = app.update(Message::ConfirmRemoteClose(id, Uuid::new_v4()));
+        assert!(!app.remote_port_closing(id));
+        app.config.tunnels[0].host = "another.invalid".into();
+        let _ = app.update(Message::ConfirmRemoteClose(id, token));
+        let _ = app.update(Message::RemotePortInspected(
+            id,
+            token,
+            Err("stale result".into()),
+        ));
+        assert!(matches!(
+            app.remote_ports[&id].phase,
+            RemotePortPhase::Review(_)
+        ));
+    }
+
+    #[test]
+    fn automatic_start_and_duplicate_confirmation_cannot_bypass_review() {
+        let (mut app, id) = app();
+        let token = state(&mut app, id, RemotePortPhase::Review(report()));
+        let _ = app.update(Message::StartAll);
+        assert_eq!(app.manager.running_count(), 0);
+        // Dropping the lazy task prevents any external command; state transition alone is tested.
+        let task = app.update(Message::ConfirmRemoteClose(id, token));
+        assert!(app.remote_port_closing(id));
+        drop(task);
+        let _ = app.update(Message::ConfirmRemoteClose(id, token));
+        let _ = app.update(Message::CancelRemotePort(id));
+        assert!(app.remote_port_closing(id));
+        let _ = app.update(Message::RemotePortClosed(id, token, Err("changed".into())));
+        assert!(matches!(
+            app.remote_ports[&id].phase,
+            RemotePortPhase::Failed(_)
+        ));
+        let _ = app.update(Message::ConfirmRemoteClose(id, token));
+        assert!(!app.remote_port_closing(id));
+    }
+
+    #[test]
+    fn forward_failure_pauses_retries_but_old_stderr_cannot_affect_new_process() {
+        let (mut app, id) = app();
+        app.latest_ssh_pids.insert(id, 200);
+        let line = "Error: remote port forwarding failed for listen port 17897".to_string();
+        app.event_tx
+            .send(ProcessEvent::Output {
+                id,
+                pid: 100,
+                line: line.clone(),
+            })
+            .unwrap();
+        let _ = app.on_tick();
+        assert!(!app.remote_conflicts.contains(&id));
+        app.event_tx
+            .send(ProcessEvent::Output { id, pid: 200, line })
+            .unwrap();
+        let _ = app.on_tick();
+        assert!(app.remote_conflicts.contains(&id));
+        app.handle_disconnect(id, Duration::from_secs(1), "exit 255".into());
+        assert!(!app.reconnect.contains(id));
+        assert!(app.errors[&id].contains("自动重试已暂停"));
+    }
 }

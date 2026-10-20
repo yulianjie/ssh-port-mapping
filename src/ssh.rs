@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub enum ProcessEvent {
-    Output { id: Uuid, line: String },
+    Output { id: Uuid, pid: u32, line: String },
 }
 
 #[derive(Debug)]
@@ -65,7 +65,7 @@ impl TunnelManager {
             let id = config.id;
             thread::spawn(move || {
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    if events.send(ProcessEvent::Output { id, line }).is_err() {
+                    if events.send(ProcessEvent::Output { id, pid, line }).is_err() {
                         break;
                     }
                 }
@@ -150,11 +150,21 @@ pub fn command_args(config: &TunnelConfig) -> Vec<OsString> {
         "{}:{}:{}:{}",
         config.bind_address, config.bind_port, config.target_host, config.target_port
     );
-    let mut args = vec![
-        OsString::from("-N"),
-        OsString::from("-T"),
+    let mut args = vec![OsString::from("-N")];
+    args.extend(connection_args(config));
+    args.extend([
         OsString::from("-o"),
         OsString::from("ExitOnForwardFailure=yes"),
+    ]);
+    args.push(OsString::from(config.kind.ssh_flag()));
+    args.push(OsString::from(mapping));
+    args.push(OsString::from(format!("{}@{}", config.user, config.host)));
+    args
+}
+
+pub(crate) fn connection_args(config: &TunnelConfig) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("-T"),
         OsString::from("-o"),
         OsString::from("BatchMode=yes"),
         OsString::from("-o"),
@@ -172,9 +182,6 @@ pub fn command_args(config: &TunnelConfig) -> Vec<OsString> {
         args.push(OsString::from("-J"));
         args.push(OsString::from(proxy_jump));
     }
-    args.push(OsString::from(config.kind.ssh_flag()));
-    args.push(OsString::from(mapping));
-    args.push(OsString::from(format!("{}@{}", config.user, config.host)));
     args
 }
 
