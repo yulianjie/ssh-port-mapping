@@ -4,6 +4,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::thread;
+
+const MAX_RESOLVER_WORKERS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshConnection {
@@ -27,30 +31,82 @@ pub struct SshConfigImport {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+pub enum SshImportProgress {
+    HostsFound(PathBuf),
+    HostResolved(usize, SshConnection),
+}
+
+#[derive(Default)]
+struct HostDiscovery {
+    aliases: Vec<String>,
+    seen_aliases: HashSet<String>,
+    visited: HashSet<PathBuf>,
+    resolve_sequentially: bool,
+}
+
 pub fn import_default_ssh_config() -> Result<SshConfigImport, String> {
+    import_default_config(None)
+}
+
+pub fn import_default_ssh_config_with_progress(
+    report: impl Fn(SshImportProgress) + Sync,
+) -> Result<SshConfigImport, String> {
+    import_default_config(Some(&report))
+}
+
+fn import_default_config(
+    report: Option<&(dyn Fn(SshImportProgress) + Sync)>,
+) -> Result<SshConfigImport, String> {
     let user_dirs = UserDirs::new().ok_or_else(|| "无法确定当前用户的主目录".to_string())?;
     let home_dir = user_dirs.home_dir();
     let config_path = home_dir.join(".ssh").join("config");
-    import_ssh_config(&config_path, home_dir)
+    import_ssh_config(&config_path, home_dir, report)
 }
 
-fn import_ssh_config(config_path: &Path, home_dir: &Path) -> Result<SshConfigImport, String> {
+fn import_ssh_config(
+    config_path: &Path,
+    home_dir: &Path,
+    report: Option<&(dyn Fn(SshImportProgress) + Sync)>,
+) -> Result<SshConfigImport, String> {
     if !config_path.is_file() {
         return Err(format!("未找到 SSH 配置文件：{}", config_path.display()));
     }
 
-    let aliases = discover_host_aliases(config_path, home_dir)?;
+    let HostDiscovery {
+        aliases,
+        resolve_sequentially,
+        ..
+    } = discover_host_aliases(config_path, home_dir)?;
     if aliases.is_empty() {
         return Err(format!(
             "SSH 配置文件中没有可导入的具体 Host 别名：{}",
             config_path.display()
         ));
     }
+    if let Some(report) = report {
+        report(SshImportProgress::HostsFound(config_path.to_owned()));
+    }
 
+    let workers = if resolve_sequentially {
+        1
+    } else {
+        thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(MAX_RESOLVER_WORKERS)
+            .min(aliases.len())
+    };
+    let resolved = resolve_aliases(&aliases, workers, |index, alias| {
+        let result = resolve_connection(config_path, alias);
+        if let (Some(report), Ok(connection)) = (report, &result) {
+            report(SshImportProgress::HostResolved(index, connection.clone()));
+        }
+        result
+    });
     let mut connections = Vec::new();
     let mut warnings = Vec::new();
-    for alias in aliases {
-        match resolve_connection(config_path, &alias) {
+    for (alias, result) in aliases.into_iter().zip(resolved) {
+        match result {
             Ok(connection) => connections.push(connection),
             Err(error) => warnings.push(format!("{alias}: {error}")),
         }
@@ -71,42 +127,67 @@ fn import_ssh_config(config_path: &Path, home_dir: &Path) -> Result<SshConfigImp
     })
 }
 
-fn discover_host_aliases(config_path: &Path, home_dir: &Path) -> Result<Vec<String>, String> {
-    let include_root = config_path
-        .parent()
-        .map(Path::to_owned)
-        .unwrap_or_else(|| home_dir.to_owned());
-    let mut visited = HashSet::new();
-    let mut seen_aliases = HashSet::new();
-    let mut aliases = Vec::new();
-    discover_file(
-        config_path,
-        home_dir,
-        &include_root,
-        true,
-        &mut visited,
-        &mut seen_aliases,
-        &mut aliases,
-    )?;
-    Ok(aliases)
+fn resolve_aliases(
+    aliases: &[String],
+    workers: usize,
+    resolve: impl Fn(usize, &str) -> Result<SshConnection, String> + Sync,
+) -> Vec<Result<SshConnection, String>> {
+    if workers <= 1 {
+        return aliases
+            .iter()
+            .enumerate()
+            .map(|(index, alias)| resolve(index, alias))
+            .collect();
+    }
+
+    // Let each worker take the next available alias and fill its original slot.
+    let mut results = vec![None; aliases.len()];
+    let pending = Mutex::new(aliases.iter().zip(&mut results).enumerate());
+    let run_worker = || loop {
+        let next = pending.lock().expect("SSH 导入队列锁异常").next();
+        let Some((index, (alias, result))) = next else {
+            break;
+        };
+        *result = Some(resolve(index, alias));
+    };
+    thread::scope(|scope| {
+        for _ in 1..workers {
+            if thread::Builder::new()
+                .spawn_scoped(scope, run_worker)
+                .is_err()
+            {
+                break;
+            }
+        }
+        run_worker();
+    });
+
+    results
+        .into_iter()
+        .map(|result| result.expect("SSH 导入任务未完成"))
+        .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+fn discover_host_aliases(config_path: &Path, home_dir: &Path) -> Result<HostDiscovery, String> {
+    let include_root = config_path.parent().unwrap_or(home_dir);
+    let mut discovery = HostDiscovery::default();
+    discover_file(config_path, home_dir, include_root, true, &mut discovery)?;
+    Ok(discovery)
+}
+
 fn discover_file(
     path: &Path,
     home_dir: &Path,
     include_root: &Path,
     required: bool,
-    visited: &mut HashSet<PathBuf>,
-    seen_aliases: &mut HashSet<String>,
-    aliases: &mut Vec<String>,
+    discovery: &mut HostDiscovery,
 ) -> Result<(), String> {
     let canonical = match path.canonicalize() {
         Ok(path) => path,
         Err(error) if !required && error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(format!("无法打开 {}：{error}", path.display())),
     };
-    if !visited.insert(canonical.clone()) {
+    if !discovery.visited.insert(canonical.clone()) {
         return Ok(());
     }
 
@@ -119,23 +200,28 @@ fn discover_file(
         match keyword.as_str() {
             "host" => {
                 for alias in values.into_iter().filter(|value| is_concrete_alias(value)) {
-                    if seen_aliases.insert(alias.clone()) {
-                        aliases.push(alias);
+                    if discovery.seen_aliases.insert(alias.clone()) {
+                        discovery.aliases.push(alias);
                     }
                 }
             }
+            "match" => {
+                // Match exec may run a command with side effects for each alias.
+                discovery.resolve_sequentially |= values.iter().any(|value| {
+                    let condition = value.trim_start_matches('!').split('=').next();
+                    condition.is_some_and(|condition| condition.eq_ignore_ascii_case("exec"))
+                });
+            }
             "include" => {
                 for pattern in values {
+                    // OpenSSH may expand paths that discovery cannot inspect.
+                    discovery.resolve_sequentially |= pattern.contains("${")
+                        || pattern.replace("%d", "").contains('%')
+                        || (pattern.starts_with('~')
+                            && !pattern.starts_with("~/")
+                            && !pattern.starts_with("~\\"));
                     for included in expand_include(&pattern, home_dir, include_root)? {
-                        discover_file(
-                            &included,
-                            home_dir,
-                            include_root,
-                            false,
-                            visited,
-                            seen_aliases,
-                            aliases,
-                        )?;
+                        discover_file(&included, home_dir, include_root, false, discovery)?;
                     }
                 }
             }
@@ -348,9 +434,46 @@ mod tests {
         )
         .unwrap();
 
-        let aliases = discover_host_aliases(&ssh_dir.join("config"), &root).unwrap();
-        assert_eq!(aliases, ["jump", "app", "direct"]);
+        let config_path = ssh_dir.join("config");
+        let discovery = discover_host_aliases(&config_path, &root).unwrap();
+        assert_eq!(discovery.aliases, ["jump", "app", "direct"]);
+        assert!(!discovery.resolve_sequentially);
+
+        fs::write(
+            includes.join("servers.conf"),
+            "Host jump app\n  User deploy\nMatch final !ExEc=\"helper command\"\n",
+        )
+        .unwrap();
+        let discovery = discover_host_aliases(&config_path, &root).unwrap();
+        assert_eq!(discovery.aliases, ["jump", "app", "direct"]);
+        assert!(discovery.resolve_sequentially);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resolves_aliases_concurrently_in_discovery_order_with_errors() {
+        let aliases = ["first", "broken", "last"].map(str::to_owned);
+        let (second_started, second_ready) = std::sync::mpsc::channel();
+        let second_ready = Mutex::new(second_ready);
+        let resolved = resolve_aliases(&aliases, 2, |index, alias| {
+            assert_eq!(aliases[index], alias);
+            if alias == "first" {
+                second_ready
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("第二个别名应在第一个别名完成前开始解析");
+            }
+            if alias == "broken" {
+                second_started.send(()).unwrap();
+                return Err("解析失败".to_owned());
+            }
+            parse_effective_config(alias, "user deploy\nport 22\n")
+        });
+
+        assert_eq!(resolved[0].as_ref().unwrap().alias, "first");
+        assert_eq!(resolved[1].as_ref().unwrap_err(), "解析失败");
+        assert_eq!(resolved[2].as_ref().unwrap().alias, "last");
     }
 
     #[test]

@@ -7,7 +7,7 @@ mod icon;
 mod tray;
 
 use iced::widget::{
-    button, checkbox, column, container, pick_list, row, rule, scrollable, text, text_input,
+    button, checkbox, column, container, keyed, pick_list, row, rule, scrollable, text, text_input,
 };
 use iced::{
     Alignment, Color, Element, Fill, Length, Size, Subscription, Task, Theme, event, time, window,
@@ -20,9 +20,11 @@ use portweave::notification::{self, NotificationEvent};
 use portweave::reconnect::{ReconnectTracker, RetryDecision};
 use portweave::remote_port::{self, Inspection};
 use portweave::ssh::{ProcessEvent, TunnelManager};
-use portweave::ssh_config::{SshConfigImport, SshConnection, import_default_ssh_config};
+use portweave::ssh_config::{
+    SshConfigImport, SshConnection, SshImportProgress, import_default_ssh_config_with_progress,
+};
 use portweave::startup;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -87,6 +89,7 @@ enum Message {
     ResumeAfterInspection(Uuid, Uuid),
     NewTunnel,
     ImportSshConfig,
+    SshImportProgress(SshImportProgress),
     SshConfigImported(Result<SshConfigImport, String>),
     SelectImportedConnection(usize),
     CancelImport,
@@ -135,7 +138,7 @@ struct PortWeave {
     launch_at_login_supported: bool,
     launch_at_login: bool,
     pending_delete: Option<Uuid>,
-    imported_connections: Vec<SshConnection>,
+    imported_connections: BTreeMap<usize, SshConnection>,
     import_source: Option<PathBuf>,
     importing: bool,
     remote_conflicts: HashSet<Uuid>,
@@ -199,7 +202,7 @@ impl PortWeave {
             launch_at_login_supported,
             launch_at_login,
             pending_delete: None,
-            imported_connections: Vec::new(),
+            imported_connections: BTreeMap::new(),
             import_source: None,
             importing: false,
             remote_conflicts: HashSet::new(),
@@ -371,21 +374,25 @@ impl PortWeave {
                 self.form = TunnelForm::default();
                 self.page = Page::Editor;
             }
-            Message::ImportSshConfig => {
+            Message::ImportSshConfig if !self.importing => {
                 self.importing = true;
-                return Task::perform(
-                    async { import_default_ssh_config() },
-                    Message::SshConfigImported,
-                );
+                self.import_source = None;
+                self.imported_connections.clear();
+                self.page = Page::Import;
+                return ssh_import_task();
             }
+            Message::ImportSshConfig => {}
+            Message::SshImportProgress(progress) => match progress {
+                SshImportProgress::HostsFound(path) => self.import_source = Some(path),
+                SshImportProgress::HostResolved(index, connection) => {
+                    self.imported_connections.insert(index, connection);
+                }
+            },
             Message::SshConfigImported(result) => {
                 self.importing = false;
                 match result {
                     Ok(import) => {
                         let count = import.connections.len();
-                        self.import_source = Some(import.config_path);
-                        self.imported_connections = import.connections;
-                        self.page = Page::Import;
                         if import.warnings.is_empty() {
                             self.push_log(format!("在 OpenSSH 配置中找到 {count} 个连接。"));
                         } else {
@@ -398,11 +405,16 @@ impl PortWeave {
                             }
                         }
                     }
-                    Err(error) => self.banner = Some(format!("无法导入 SSH 配置：{error}")),
+                    Err(error) => {
+                        if self.page == Page::Import && self.imported_connections.is_empty() {
+                            self.page = Page::Tunnels;
+                        }
+                        self.banner = Some(format!("无法导入 SSH 配置：{error}"));
+                    }
                 }
             }
             Message::SelectImportedConnection(index) => {
-                if let Some(connection) = self.imported_connections.get(index) {
+                if let Some(connection) = self.imported_connections.get(&index) {
                     self.form = TunnelForm::from_ssh_connection(connection);
                     self.page = Page::Editor;
                 }
@@ -573,7 +585,7 @@ impl PortWeave {
             "[{}] 正在检查远端端口 {}；仅检查，自动重试已暂停。",
             config.name, config.bind_port
         ));
-        remote_task(
+        background_task(
             move || remote_port::inspect(&config),
             move |result| Message::RemotePortInspected(id, token, result),
         )
@@ -600,7 +612,7 @@ impl PortWeave {
             "[{}] 用户已手动确认关闭远端 PID {}；正在重新核对占用。",
             config.name, inspection.processes[0].pid
         ));
-        remote_task(
+        background_task(
             move || remote_port::terminate(&config, &inspection),
             move |result| Message::RemotePortClosed(id, token, result),
         )
@@ -1391,31 +1403,31 @@ impl PortWeave {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "~/.ssh/config".into());
+        let subtitle = if !self.importing {
+            "选择一个具体的 Host 别名，然后补充端口映射"
+        } else if self.import_source.is_none() {
+            "正在读取 SSH 配置…"
+        } else {
+            "正在解析 SSH 配置，已显示的连接可以使用。"
+        };
         let header = row![
-            self.page_header(
-                "导入 SSH 连接",
-                "选择一个具体的 Host 别名，然后补充端口映射"
-            ),
-            button("取消")
+            self.page_header("导入 SSH 连接", subtitle),
+            button("返回")
                 .style(button::secondary)
                 .on_press(Message::CancelImport),
         ]
         .spacing(20)
         .align_y(Alignment::Center);
 
-        let mut connections = column![
-            text(format!("来源：{source}"))
-                .size(12)
-                .color(Color::from_rgb8(148, 163, 184))
-        ]
-        .spacing(12);
-        for (index, connection) in self.imported_connections.iter().enumerate() {
+        let mut connections = keyed::Column::new().spacing(12);
+        for (&index, connection) in &self.imported_connections {
             let route = connection
                 .proxy_jump
                 .as_deref()
                 .map(|jump| format!("通过 {jump}"))
                 .unwrap_or_else(|| "直接连接".into());
             connections = connections.push(
+                index,
                 container(
                     row![
                         column![
@@ -1439,6 +1451,13 @@ impl PortWeave {
             );
         }
 
+        let connections = column![
+            text(format!("来源：{source}"))
+                .size(12)
+                .color(Color::from_rgb8(148, 163, 184)),
+            connections
+        ]
+        .spacing(12);
         container(column![header, scrollable(connections).height(Fill)].spacing(24))
             .padding(30)
             .width(Fill)
@@ -1728,20 +1747,42 @@ fn nav_button(label: &str, page: Page, current: Page) -> Element<'_, Message> {
         .into()
 }
 
-fn remote_task<T: Send + 'static>(
+fn background_task<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
     done: impl FnOnce(Result<T, String>) -> Message + Send + 'static,
 ) -> Task<Message> {
-    Task::perform(
-        async move {
-            let (tx, rx) = iced::futures::channel::oneshot::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(work());
-            });
-            rx.await
-                .unwrap_or_else(|_| Err("远端操作线程异常结束，请重新检查".into()))
-        },
-        done,
+    Task::perform(async move { start_background_work(work).await }, done)
+}
+
+fn start_background_work<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> impl Future<Output = Result<T, String>> {
+    let (tx, rx) = iced::futures::channel::oneshot::channel();
+    let started = std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(work());
+    });
+    async move {
+        started.map_err(|error| format!("无法启动后台任务：{error}"))?;
+        rx.await
+            .unwrap_or_else(|_| Err("后台任务异常结束，请重试".into()))
+    }
+}
+
+fn ssh_import_task() -> Task<Message> {
+    use iced::futures::{StreamExt, channel::mpsc, stream};
+
+    let (tx, rx) = mpsc::unbounded();
+    let result = start_background_work(move || {
+        import_default_ssh_config_with_progress(move |progress| {
+            let _ = tx.unbounded_send(progress);
+        })
+    });
+    // Deliver the completed import after every progress message.
+    Task::stream(
+        rx.map(Message::SshImportProgress)
+            .chain(stream::once(async {
+                Message::SshConfigImported(result.await)
+            })),
     )
 }
 
@@ -1776,7 +1817,7 @@ fn field<'a>(label: &'a str, input: iced::widget::TextInput<'a, Message>) -> Ele
 }
 
 #[cfg(test)]
-mod remote_port_tests {
+mod tests {
     use super::*;
 
     fn app() -> (PortWeave, Uuid) {
@@ -1812,7 +1853,7 @@ mod remote_port_tests {
                 launch_at_login_supported: false,
                 launch_at_login: false,
                 pending_delete: None,
-                imported_connections: Vec::new(),
+                imported_connections: BTreeMap::new(),
                 import_source: None,
                 importing: false,
                 remote_conflicts: HashSet::new(),
@@ -1843,6 +1884,42 @@ mod remote_port_tests {
             },
         );
         token
+    }
+
+    #[test]
+    fn ssh_import_allows_selection_before_all_hosts_are_resolved() {
+        let (mut app, _) = app();
+        app.page = Page::Import;
+        app.importing = true;
+        let path = PathBuf::from("config");
+        let connection = SshConnection {
+            alias: "app".into(),
+            host_name: "example.invalid".into(),
+            user: "deploy".into(),
+            port: 2202,
+            proxy_jump: Some("bastion".into()),
+        };
+        let _ = app.update(Message::SshImportProgress(SshImportProgress::HostsFound(
+            path.clone(),
+        )));
+        let _ = app.update(Message::SshImportProgress(SshImportProgress::HostResolved(
+            2,
+            connection.clone(),
+        )));
+        let _ = app.update(Message::SelectImportedConnection(2));
+
+        assert!(app.importing);
+        assert_eq!(app.page, Page::Editor);
+        assert_eq!(app.form.host, "app");
+        assert_eq!(app.form.proxy_jump, "bastion");
+
+        let _ = app.update(Message::SshConfigImported(Ok(SshConfigImport {
+            config_path: path,
+            connections: vec![connection],
+            warnings: Vec::new(),
+        })));
+        assert!(!app.importing);
+        assert_eq!(app.page, Page::Editor);
     }
 
     #[test]
