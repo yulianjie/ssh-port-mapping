@@ -22,6 +22,7 @@ use portweave::remote_port::{self, Inspection};
 use portweave::ssh::{ProcessEvent, TunnelManager};
 use portweave::ssh_config::{
     SshConfigImport, SshConnection, SshImportProgress, import_default_ssh_config_with_progress,
+    resolve_connection,
 };
 use portweave::startup;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -92,6 +93,7 @@ enum Message {
     SshImportProgress(SshImportProgress),
     SshConfigImported(Result<SshConfigImport, String>),
     SelectImportedConnection(usize),
+    ImportedConnectionResolved(usize, Result<SshConnection, String>),
     CancelImport,
     SaveTunnel,
     CancelEdit,
@@ -138,12 +140,18 @@ struct PortWeave {
     launch_at_login_supported: bool,
     launch_at_login: bool,
     pending_delete: Option<Uuid>,
-    imported_connections: BTreeMap<usize, SshConnection>,
+    imported_connections: BTreeMap<usize, ImportedHost>,
     import_source: Option<PathBuf>,
     importing: bool,
+    resolving_import: Option<usize>,
     remote_conflicts: HashSet<Uuid>,
     remote_ports: HashMap<Uuid, RemotePortState>,
     latest_ssh_pids: HashMap<Uuid, u32>,
+}
+
+enum ImportedHost {
+    Ready(SshConnection),
+    Deferred(String),
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +213,7 @@ impl PortWeave {
             imported_connections: BTreeMap::new(),
             import_source: None,
             importing: false,
+            resolving_import: None,
             remote_conflicts: HashSet::new(),
             remote_ports: HashMap::new(),
             latest_ssh_pids: HashMap::new(),
@@ -374,7 +383,7 @@ impl PortWeave {
                 self.form = TunnelForm::default();
                 self.page = Page::Editor;
             }
-            Message::ImportSshConfig if !self.importing => {
+            Message::ImportSshConfig if !self.importing && self.resolving_import.is_none() => {
                 self.importing = true;
                 self.import_source = None;
                 self.imported_connections.clear();
@@ -383,19 +392,38 @@ impl PortWeave {
             }
             Message::ImportSshConfig => {}
             Message::SshImportProgress(progress) => match progress {
-                SshImportProgress::HostsFound(path) => self.import_source = Some(path),
+                SshImportProgress::HostsFound {
+                    config_path,
+                    deferred,
+                } => {
+                    self.import_source = Some(config_path);
+                    self.imported_connections.extend(
+                        deferred
+                            .into_iter()
+                            .map(|(index, alias)| (index, ImportedHost::Deferred(alias))),
+                    );
+                }
                 SshImportProgress::HostResolved(index, connection) => {
-                    self.imported_connections.insert(index, connection);
+                    self.imported_connections
+                        .insert(index, ImportedHost::Ready(connection));
                 }
             },
             Message::SshConfigImported(result) => {
                 self.importing = false;
                 match result {
                     Ok(import) => {
-                        let count = import.connections.len();
-                        if import.warnings.is_empty() {
-                            self.push_log(format!("在 OpenSSH 配置中找到 {count} 个连接。"));
-                        } else {
+                        let count = self.imported_connections.len();
+                        let deferred = self
+                            .imported_connections
+                            .values()
+                            .filter(|host| matches!(host, ImportedHost::Deferred(_)))
+                            .count();
+                        let mut summary = format!("在 OpenSSH 配置中找到 {count} 个连接。");
+                        if deferred > 0 {
+                            summary.push_str(&format!("其中 {deferred} 个会在选择时解析。"));
+                        }
+                        self.push_log(summary);
+                        if !import.warnings.is_empty() {
                             let skipped = import.warnings.len();
                             self.banner = Some(format!(
                                 "找到 {count} 个连接；另有 {skipped} 个 Host 别名无法解析。"
@@ -413,12 +441,46 @@ impl PortWeave {
                     }
                 }
             }
-            Message::SelectImportedConnection(index) => {
-                if let Some(connection) = self.imported_connections.get(&index) {
-                    self.form = TunnelForm::from_ssh_connection(connection);
-                    self.page = Page::Editor;
+            Message::SelectImportedConnection(index) if self.page == Page::Import => {
+                match self.imported_connections.get(&index) {
+                    Some(ImportedHost::Ready(connection)) => {
+                        self.form = TunnelForm::from_ssh_connection(connection);
+                        self.page = Page::Editor;
+                    }
+                    Some(ImportedHost::Deferred(alias)) if self.resolving_import.is_none() => {
+                        if let Some(path) = self.import_source.clone() {
+                            let alias = alias.clone();
+                            self.resolving_import = Some(index);
+                            self.banner = None;
+                            return background_task(
+                                move || resolve_connection(&path, &alias),
+                                move |result| Message::ImportedConnectionResolved(index, result),
+                            );
+                        }
+                    }
+                    _ => {}
                 }
             }
+            Message::SelectImportedConnection(_) => {}
+            Message::ImportedConnectionResolved(index, result)
+                if self.resolving_import == Some(index) =>
+            {
+                self.resolving_import = None;
+                match result {
+                    Ok(connection) => {
+                        if self.page == Page::Import {
+                            self.form = TunnelForm::from_ssh_connection(&connection);
+                            self.page = Page::Editor;
+                        }
+                        self.imported_connections
+                            .insert(index, ImportedHost::Ready(connection));
+                    }
+                    Err(error) => {
+                        self.banner = Some(format!("无法解析所选 SSH 连接：{error}"));
+                    }
+                }
+            }
+            Message::ImportedConnectionResolved(_, _) => {}
             Message::CancelImport => self.page = Page::Tunnels,
             Message::SaveTunnel => self.save_tunnel(),
             Message::CancelEdit => {
@@ -944,7 +1006,9 @@ impl PortWeave {
                 button("全部停止")
                     .style(button::secondary)
                     .on_press(Message::StopAll),
-                if self.importing {
+                if self.resolving_import.is_some() {
+                    button("正在解析所选 SSH 连接…").style(button::secondary)
+                } else if self.importing {
                     button("正在导入 SSH 配置…").style(button::secondary)
                 } else {
                     button("导入 SSH 配置")
@@ -1420,28 +1484,49 @@ impl PortWeave {
         .align_y(Alignment::Center);
 
         let mut connections = keyed::Column::new().spacing(12);
-        for (&index, connection) in &self.imported_connections {
-            let route = connection
-                .proxy_jump
-                .as_deref()
-                .map(|jump| format!("通过 {jump}"))
-                .unwrap_or_else(|| "直接连接".into());
-            connections = connections.push(
-                index,
-                container(
-                    row![
+        let hosts = self.imported_connections.iter();
+        let ready = hosts
+            .clone()
+            .filter(|(_, host)| matches!(host, ImportedHost::Ready(_)));
+        let deferred = hosts.filter(|(_, host)| matches!(host, ImportedHost::Deferred(_)));
+        for (&index, host) in ready.chain(deferred) {
+            let (details, label, enabled) = match host {
+                ImportedHost::Ready(connection) => {
+                    let route = connection
+                        .proxy_jump
+                        .as_deref()
+                        .map(|jump| format!("通过 {jump}"))
+                        .unwrap_or_else(|| "直接连接".into());
+                    (
                         column![
                             text(&connection.alias).size(18),
                             text(connection.destination())
                                 .size(13)
                                 .color(Color::from_rgb8(148, 163, 184)),
                             text(route).size(12).color(Color::from_rgb8(148, 163, 184)),
-                        ]
-                        .spacing(5)
-                        .width(Fill),
-                        button("使用此连接")
-                            .style(button::primary)
-                            .on_press(Message::SelectImportedConnection(index)),
+                        ],
+                        "使用此连接",
+                        true,
+                    )
+                }
+                ImportedHost::Deferred(alias) => (
+                    column![text(alias).size(18)],
+                    if self.resolving_import == Some(index) {
+                        "正在解析…"
+                    } else {
+                        "解析并使用"
+                    },
+                    self.resolving_import.is_none(),
+                ),
+            };
+            connections = connections.push(
+                index,
+                container(
+                    row![
+                        details.spacing(5).width(Fill),
+                        button(label).style(button::primary).on_press_maybe(
+                            enabled.then_some(Message::SelectImportedConnection(index))
+                        ),
                     ]
                     .align_y(Alignment::Center),
                 )
@@ -1856,6 +1941,7 @@ mod tests {
                 imported_connections: BTreeMap::new(),
                 import_source: None,
                 importing: false,
+                resolving_import: None,
                 remote_conflicts: HashSet::new(),
                 remote_ports: HashMap::new(),
                 latest_ssh_pids: HashMap::new(),
@@ -1899,19 +1985,52 @@ mod tests {
             port: 2202,
             proxy_jump: Some("bastion".into()),
         };
-        let _ = app.update(Message::SshImportProgress(SshImportProgress::HostsFound(
-            path.clone(),
-        )));
+        let _ = app.update(Message::SshImportProgress(SshImportProgress::HostsFound {
+            config_path: path.clone(),
+            deferred: vec![(0, "bootstrap".into()), (1, "other".into())],
+        }));
         let _ = app.update(Message::SshImportProgress(SshImportProgress::HostResolved(
             2,
             connection.clone(),
         )));
+        assert_eq!(app.resolving_import, None);
+        let _ = app.update(Message::SelectImportedConnection(0));
+        assert_eq!(app.resolving_import, Some(0));
+        assert_eq!(app.page, Page::Import);
+        let _ = app.update(Message::SelectImportedConnection(1));
+        assert_eq!(app.resolving_import, Some(0));
+
+        let _ = app.update(Message::ImportedConnectionResolved(
+            0,
+            Err("解析失败".into()),
+        ));
+        assert_eq!(app.resolving_import, None);
+        assert!(matches!(
+            app.imported_connections.get(&0),
+            Some(ImportedHost::Deferred(_))
+        ));
+        let _ = app.update(Message::SelectImportedConnection(0));
+        assert_eq!(app.resolving_import, Some(0));
+
         let _ = app.update(Message::SelectImportedConnection(2));
 
         assert!(app.importing);
         assert_eq!(app.page, Page::Editor);
         assert_eq!(app.form.host, "app");
         assert_eq!(app.form.proxy_jump, "bastion");
+        let _ = app.update(Message::ImportedConnectionResolved(
+            0,
+            Ok(SshConnection {
+                alias: "bootstrap".into(),
+                ..connection.clone()
+            }),
+        ));
+        assert_eq!(app.resolving_import, None);
+        assert!(matches!(
+            app.imported_connections.get(&0),
+            Some(ImportedHost::Ready(_))
+        ));
+        assert_eq!(app.form.host, "app");
 
         let _ = app.update(Message::SshConfigImported(Ok(SshConfigImport {
             config_path: path,
@@ -1920,6 +2039,31 @@ mod tests {
         })));
         assert!(!app.importing);
         assert_eq!(app.page, Page::Editor);
+    }
+
+    #[test]
+    fn selecting_a_deferred_host_opens_the_editor_when_it_resolves() {
+        let (mut app, _) = app();
+        app.page = Page::Import;
+        let _ = app.update(Message::SshImportProgress(SshImportProgress::HostsFound {
+            config_path: PathBuf::from("config"),
+            deferred: vec![(0, "bootstrap".into())],
+        }));
+        let _ = app.update(Message::SelectImportedConnection(0));
+        let _ = app.update(Message::ImportedConnectionResolved(
+            0,
+            Ok(SshConnection {
+                alias: "bootstrap".into(),
+                host_name: "example.invalid".into(),
+                user: "deploy".into(),
+                port: 2202,
+                proxy_jump: None,
+            }),
+        ));
+
+        assert_eq!(app.page, Page::Editor);
+        assert_eq!(app.form.host, "bootstrap");
+        assert_eq!(app.form.ssh_port, "2202");
     }
 
     #[test]

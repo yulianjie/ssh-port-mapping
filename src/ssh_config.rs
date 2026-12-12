@@ -1,5 +1,5 @@
 use directories::UserDirs;
-use glob::glob;
+use glob::{MatchOptions, Pattern, glob};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,7 +33,10 @@ pub struct SshConfigImport {
 
 #[derive(Debug, Clone)]
 pub enum SshImportProgress {
-    HostsFound(PathBuf),
+    HostsFound {
+        config_path: PathBuf,
+        deferred: Vec<(usize, String)>,
+    },
     HostResolved(usize, SshConnection),
 }
 
@@ -42,31 +45,67 @@ struct HostDiscovery {
     aliases: Vec<String>,
     seen_aliases: HashSet<String>,
     visited: HashSet<PathBuf>,
-    resolve_sequentially: bool,
+    exec_scopes: Vec<ExecScope>,
+}
+
+enum ExecScope {
+    AnyHost,
+    OriginalHost {
+        patterns: Vec<(bool, Pattern)>,
+        negated: bool,
+    },
+}
+
+impl ExecScope {
+    fn may_run_for(&self, alias: &str) -> bool {
+        let Self::OriginalHost { patterns, negated } = self else {
+            return true;
+        };
+        // OpenSSH may interpret destinations such as user@host or ssh://host.
+        if !alias.bytes().all(is_hostname_byte) {
+            return true;
+        }
+        let options = MatchOptions {
+            case_sensitive: false,
+            ..MatchOptions::new()
+        };
+        let mut matched = false;
+        for (excluded, pattern) in patterns {
+            if pattern.matches_with(alias, options) {
+                if *excluded {
+                    return *negated;
+                }
+                matched = true;
+            }
+        }
+        matched != *negated
+    }
 }
 
 pub fn import_default_ssh_config() -> Result<SshConfigImport, String> {
-    import_default_config(None)
+    import_default_config(false, None)
 }
 
 pub fn import_default_ssh_config_with_progress(
     report: impl Fn(SshImportProgress) + Sync,
 ) -> Result<SshConfigImport, String> {
-    import_default_config(Some(&report))
+    import_default_config(true, Some(&report))
 }
 
 fn import_default_config(
+    defer_exec: bool,
     report: Option<&(dyn Fn(SshImportProgress) + Sync)>,
 ) -> Result<SshConfigImport, String> {
     let user_dirs = UserDirs::new().ok_or_else(|| "无法确定当前用户的主目录".to_string())?;
     let home_dir = user_dirs.home_dir();
     let config_path = home_dir.join(".ssh").join("config");
-    import_ssh_config(&config_path, home_dir, report)
+    import_ssh_config(&config_path, home_dir, defer_exec, report)
 }
 
 fn import_ssh_config(
     config_path: &Path,
     home_dir: &Path,
+    defer_exec: bool,
     report: Option<&(dyn Fn(SshImportProgress) + Sync)>,
 ) -> Result<SshConfigImport, String> {
     if !config_path.is_file() {
@@ -75,7 +114,7 @@ fn import_ssh_config(
 
     let HostDiscovery {
         aliases,
-        resolve_sequentially,
+        exec_scopes,
         ..
     } = discover_host_aliases(config_path, home_dir)?;
     if aliases.is_empty() {
@@ -84,19 +123,27 @@ fn import_ssh_config(
             config_path.display()
         ));
     }
+    let (deferred, immediate): (Vec<_>, Vec<_>) =
+        aliases.into_iter().enumerate().partition(|(_, alias)| {
+            defer_exec && exec_scopes.iter().any(|scope| scope.may_run_for(alias))
+        });
+    let has_deferred = !deferred.is_empty();
     if let Some(report) = report {
-        report(SshImportProgress::HostsFound(config_path.to_owned()));
+        report(SshImportProgress::HostsFound {
+            config_path: config_path.to_owned(),
+            deferred,
+        });
     }
 
-    let workers = if resolve_sequentially {
+    let workers = if !defer_exec && !exec_scopes.is_empty() {
         1
     } else {
         thread::available_parallelism()
             .map_or(1, usize::from)
             .min(MAX_RESOLVER_WORKERS)
-            .min(aliases.len())
+            .min(immediate.len())
     };
-    let resolved = resolve_aliases(&aliases, workers, |index, alias| {
+    let resolved = resolve_aliases(&immediate, workers, |index, alias| {
         let result = resolve_connection(config_path, alias);
         if let (Some(report), Ok(connection)) = (report, &result) {
             report(SshImportProgress::HostResolved(index, connection.clone()));
@@ -105,14 +152,14 @@ fn import_ssh_config(
     });
     let mut connections = Vec::new();
     let mut warnings = Vec::new();
-    for (alias, result) in aliases.into_iter().zip(resolved) {
+    for ((_, alias), result) in immediate.into_iter().zip(resolved) {
         match result {
             Ok(connection) => connections.push(connection),
             Err(error) => warnings.push(format!("{alias}: {error}")),
         }
     }
 
-    if connections.is_empty() {
+    if connections.is_empty() && !has_deferred {
         let details = warnings
             .first()
             .map(|warning| format!(": {warning}"))
@@ -128,27 +175,26 @@ fn import_ssh_config(
 }
 
 fn resolve_aliases(
-    aliases: &[String],
+    aliases: &[(usize, String)],
     workers: usize,
     resolve: impl Fn(usize, &str) -> Result<SshConnection, String> + Sync,
 ) -> Vec<Result<SshConnection, String>> {
     if workers <= 1 {
         return aliases
             .iter()
-            .enumerate()
-            .map(|(index, alias)| resolve(index, alias))
+            .map(|(index, alias)| resolve(*index, alias))
             .collect();
     }
 
     // Let each worker take the next available alias and fill its original slot.
     let mut results = vec![None; aliases.len()];
-    let pending = Mutex::new(aliases.iter().zip(&mut results).enumerate());
+    let pending = Mutex::new(aliases.iter().zip(&mut results));
     let run_worker = || loop {
         let next = pending.lock().expect("SSH 导入队列锁异常").next();
-        let Some((index, (alias, result))) = next else {
+        let Some(((index, alias), result)) = next else {
             break;
         };
-        *result = Some(resolve(index, alias));
+        *result = Some(resolve(*index, alias));
     };
     thread::scope(|scope| {
         for _ in 1..workers {
@@ -206,20 +252,21 @@ fn discover_file(
                 }
             }
             "match" => {
-                // Match exec may run a command with side effects for each alias.
-                discovery.resolve_sequentially |= values.iter().any(|value| {
-                    let condition = value.trim_start_matches('!').split('=').next();
-                    condition.is_some_and(|condition| condition.eq_ignore_ascii_case("exec"))
-                });
+                if let Some(scope) = match_exec_scope(&values) {
+                    discovery.exec_scopes.push(scope);
+                }
             }
             "include" => {
                 for pattern in values {
                     // OpenSSH may expand paths that discovery cannot inspect.
-                    discovery.resolve_sequentially |= pattern.contains("${")
+                    if pattern.contains("${")
                         || pattern.replace("%d", "").contains('%')
                         || (pattern.starts_with('~')
                             && !pattern.starts_with("~/")
-                            && !pattern.starts_with("~\\"));
+                            && !pattern.starts_with("~\\"))
+                    {
+                        discovery.exec_scopes.push(ExecScope::AnyHost);
+                    }
                     for included in expand_include(&pattern, home_dir, include_root)? {
                         discover_file(&included, home_dir, include_root, false, discovery)?;
                     }
@@ -229,6 +276,75 @@ fn discover_file(
         }
     }
     Ok(())
+}
+
+fn match_exec_scope(values: &[String]) -> Option<ExecScope> {
+    let mut guard = None;
+    let mut criteria = values.iter().map(String::as_str);
+    while let Some(token) = criteria.next() {
+        let (name, inline_argument) = token
+            .split_once('=')
+            .map_or((token, None), |(name, argument)| (name, Some(argument)));
+        let (name, negated) = name
+            .strip_prefix('!')
+            .map_or((name, false), |name| (name, true));
+        match name.to_ascii_lowercase().as_str() {
+            // OpenSSH only skips exec when a preceding criterion fails.
+            "exec" => return Some(guard.unwrap_or(ExecScope::AnyHost)),
+            "canonical" | "final" | "all" => {}
+            "originalhost" => {
+                let argument = inline_argument.or_else(|| criteria.next());
+                if guard.is_none() {
+                    guard = argument.and_then(|patterns| original_host_scope(patterns, negated));
+                }
+            }
+            "host" | "user" | "localuser" | "localnetwork" | "tagged" | "command" | "version"
+            | "sessiontype" => {
+                if inline_argument.is_none() {
+                    criteria.next();
+                }
+            }
+            _ => {
+                // An unfamiliar criterion may change how following tokens are parsed.
+                return criteria
+                    .any(|token| {
+                        token
+                            .trim_start_matches('!')
+                            .split('=')
+                            .next()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("exec"))
+                    })
+                    .then_some(ExecScope::AnyHost);
+            }
+        }
+    }
+    None
+}
+
+fn original_host_scope(patterns: &str, negated: bool) -> Option<ExecScope> {
+    let patterns = patterns
+        .split(',')
+        .map(|pattern| {
+            let (pattern, excluded) = pattern
+                .strip_prefix('!')
+                .map_or((pattern, false), |pattern| (pattern, true));
+            if pattern.is_empty()
+                || !pattern
+                    .bytes()
+                    .all(|byte| is_hostname_byte(byte) || matches!(byte, b'*' | b'?'))
+            {
+                return None;
+            }
+            Pattern::new(pattern)
+                .ok()
+                .map(|pattern| (excluded, pattern))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(ExecScope::OriginalHost { patterns, negated })
+}
+
+fn is_hostname_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
 }
 
 fn parse_directive(line: &str) -> Option<(String, Vec<String>)> {
@@ -341,9 +457,13 @@ fn expand_include(
     Ok(matches)
 }
 
-fn resolve_connection(config_path: &Path, alias: &str) -> Result<SshConnection, String> {
+pub fn resolve_connection(config_path: &Path, alias: &str) -> Result<SshConnection, String> {
     let mut command = Command::new("ssh");
-    command.arg("-G").arg("-F").arg(config_path).arg(alias);
+    command
+        .args(["-G", "-F"])
+        .arg(config_path)
+        .arg("--")
+        .arg(alias);
 
     #[cfg(target_os = "windows")]
     {
@@ -437,26 +557,98 @@ mod tests {
         let config_path = ssh_dir.join("config");
         let discovery = discover_host_aliases(&config_path, &root).unwrap();
         assert_eq!(discovery.aliases, ["jump", "app", "direct"]);
-        assert!(!discovery.resolve_sequentially);
+        assert!(discovery.exec_scopes.is_empty());
 
         fs::write(
             includes.join("servers.conf"),
-            "Host jump app\n  User deploy\nMatch final !ExEc=\"helper command\"\n",
+            "Host jump app\n  User deploy\nMatch final originalhost APP !ExEc=\"helper command\"\n",
         )
         .unwrap();
         let discovery = discover_host_aliases(&config_path, &root).unwrap();
         assert_eq!(discovery.aliases, ["jump", "app", "direct"]);
-        assert!(discovery.resolve_sequentially);
+        let [scope] = discovery.exec_scopes.as_slice() else {
+            panic!("应发现 Include 中的 Match exec");
+        };
+        assert!(scope.may_run_for("app"));
+        assert!(!scope.may_run_for("jump"));
+        assert!(!scope.may_run_for("direct"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn classifies_exec_using_only_originalhost_criteria_before_the_command() {
+        let scope = match_exec_scope(&split_words(
+            "user deploy originalhost build*,!build-local,test? exec 'helper command'",
+        ))
+        .unwrap();
+        assert!(scope.may_run_for("BUILD-01"));
+        assert!(scope.may_run_for("test1"));
+        assert!(!scope.may_run_for("build-local"));
+        assert!(!scope.may_run_for("direct"));
+
+        let scope = match_exec_scope(&split_words("!originalhost direct exec 'helper'")).unwrap();
+        assert!(!scope.may_run_for("direct"));
+        assert!(scope.may_run_for("build-01"));
+
+        for criteria in [
+            "exec 'helper' originalhost direct",
+            "host direct exec 'helper'",
+        ] {
+            assert!(
+                match_exec_scope(&split_words(criteria))
+                    .unwrap()
+                    .may_run_for("build-01")
+            );
+        }
+        assert!(match_exec_scope(&split_words("user exec")).is_none());
+    }
+
+    #[test]
+    fn an_import_with_only_deferred_hosts_lists_them_without_running_ssh() {
+        let root = std::env::temp_dir().join(format!("portweave-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config");
+        fs::write(
+            &config_path,
+            "Host first second\nMatch exec \"helper must not run during import\"\n",
+        )
+        .unwrap();
+
+        let listed = Mutex::new(Vec::new());
+        let result = import_ssh_config(
+            &config_path,
+            &root,
+            true,
+            Some(&|progress| {
+                let SshImportProgress::HostsFound { deferred, .. } = progress else {
+                    panic!("延迟解析的连接不应在导入期间解析");
+                };
+                *listed.lock().unwrap() = deferred;
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            listed.into_inner().unwrap(),
+            [(0, "first".into()), (1, "second".into())]
+        );
+        assert!(result.connections.is_empty());
+        assert!(result.warnings.is_empty());
         fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn resolves_aliases_concurrently_in_discovery_order_with_errors() {
-        let aliases = ["first", "broken", "last"].map(str::to_owned);
+        let aliases = [(1, "first"), (4, "broken"), (5, "last")]
+            .map(|(index, alias)| (index, alias.to_owned()));
         let (second_started, second_ready) = std::sync::mpsc::channel();
         let second_ready = Mutex::new(second_ready);
         let resolved = resolve_aliases(&aliases, 2, |index, alias| {
-            assert_eq!(aliases[index], alias);
+            assert!(
+                aliases
+                    .iter()
+                    .any(|entry| entry.0 == index && entry.1 == alias)
+            );
             if alias == "first" {
                 second_ready
                     .lock()

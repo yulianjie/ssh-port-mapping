@@ -69,6 +69,9 @@ ssh -N -T -o ExitOnForwardFailure=yes -o BatchMode=yes `
 `~/.ssh/config`，递归发现 `Include` 中的文件，并列出不含通配符的具体 `Host`
 别名。选择一个连接后，再填写本地或远程端口映射即可保存。
 
+普通 Host 解析完成后即可在列表顶部选择。可能触发 `Match exec` 的别名会列在后面，
+点击 **解析并使用** 时才调用 OpenSSH。
+
 连接参数通过 `ssh -G -F <config> <alias>` 交给系统 OpenSSH 解析，因此
 `HostName`、`User`、`Port` 和 `ProxyJump` 会遵循 OpenSSH 的实际匹配结果。保存时
 仍保留 `Host` 别名，使该别名下的 `IdentityFile` 等认证设置继续由 OpenSSH 管理；
